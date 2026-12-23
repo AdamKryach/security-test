@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""
+Riad Ricos — Stage 2 WordPress + Cloudflare baseline audit.
+
+Safe-by-default:
+- DNS-over-HTTPS lookups for A/AAAA/NS/MX/TXT.
+- One GET each to homepage, /wp-login.php, /wp-json/, /xmlrpc.php, /readme.html.
+- No login attempts, brute force, fuzzing, port scanning, crawling, concurrency,
+  traffic flooding, origin-IP bypass, or exploit attempts.
+
+Run:
+    python3 riadricos_stage2_audit.py
+    python3 riadricos_stage2_audit.py example.com
+
+Writes <domain>_stage2_wordpress_report.txt
+"""
+import json
+import re
+import sys
+import time
+import ssl
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+DOMAIN = (sys.argv[1] if len(sys.argv) > 1 else "riadricos.com").strip().lower()
+if "://" in DOMAIN:
+    DOMAIN = urllib.parse.urlparse(DOMAIN).hostname or DOMAIN
+DOMAIN = DOMAIN.rstrip(".")
+UA = "RiadRicos-Authorized-Baseline-Audit/1.0"
+TIMEOUT = 15
+
+def doh(name, typ):
+    url = "https://cloudflare-dns.com/dns-query?" + urllib.parse.urlencode(
+        {"name": name, "type": typ}
+    )
+    req = urllib.request.Request(url, headers={
+        "accept": "application/dns-json", "user-agent": UA
+    })
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    return [x.get("data", "") for x in data.get("Answer", [])], data.get("Status")
+
+def request_once(path):
+    url = "https://" + DOMAIN + path
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    started = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            body = r.read(512 * 1024)  # cap body read to 512 KiB
+            elapsed = (time.perf_counter() - started) * 1000
+            return {
+                "requested": url, "final_url": r.geturl(), "status": r.status,
+                "elapsed_ms": round(elapsed, 1), "headers": dict(r.headers.items()),
+                "body": body.decode("utf-8", errors="replace"), "error": None
+            }
+    except urllib.error.HTTPError as e:
+        elapsed = (time.perf_counter() - started) * 1000
+        try:
+            body = e.read(128 * 1024).decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        return {
+            "requested": url, "final_url": e.geturl(), "status": e.code,
+            "elapsed_ms": round(elapsed, 1), "headers": dict(e.headers.items()),
+            "body": body, "error": None
+        }
+    except Exception as e:
+        return {
+            "requested": url, "final_url": "", "status": None,
+            "elapsed_ms": None, "headers": {}, "body": "",
+            "error": f"{type(e).__name__}: {e}"
+        }
+
+def header_value(headers, name):
+    for k, v in headers.items():
+        if k.lower() == name.lower():
+            return v
+    return "Not present"
+
+def main():
+    out = [
+        f"RIAD RICOS — STAGE 2 WORDPRESS / CLOUDFLARE BASELINE",
+        f"Domain: {DOMAIN}",
+        f"Generated: {datetime.now(timezone.utc).isoformat()}",
+        "Method: low-impact baseline; five sequential HTTPS GETs maximum.",
+        "=" * 76, "", "1. DNS / CLOUDFLARE INDICATORS"
+    ]
+    dns = {}
+    for typ in ("A", "AAAA", "NS", "MX", "TXT"):
+        try:
+            vals, status = doh(DOMAIN, typ)
+            dns[typ] = vals
+            out.append(f"{typ}: {'; '.join(vals) if vals else f'No answer (DNS status {status})'}")
+        except Exception as e:
+            dns[typ] = []
+            out.append(f"{typ}: lookup error: {e}")
+
+    ns_text = " ".join(dns.get("NS", [])).lower()
+    a_text = " ".join(dns.get("A", [])).lower()
+    if "cloudflare" in ns_text:
+        proxy_hint = "Cloudflare nameservers detected. This alone does NOT prove the website A/AAAA record is proxied."
+    else:
+        proxy_hint = "Cloudflare nameservers not identified in returned NS answers. Check authoritative DNS provider and delegation."
+    out.append("Cloudflare DNS assessment: " + proxy_hint)
+    out.append("Important: never treat an IP address as the origin without independent confirmation.")
+
+    out += ["", "2. WORDPRESS / HTTP ENDPOINT BASELINE"]
+    results = {}
+    for path in ("/", "/wp-login.php", "/wp-json/", "/xmlrpc.php", "/readme.html"):
+        result = request_once(path)
+        results[path] = result
+        out.append("")
+        out.append(f"Endpoint: {path}")
+        out.append(f"HTTP status: {result['status']}")
+        out.append(f"Response time: {result['elapsed_ms']} ms" if result["elapsed_ms"] is not None else "Response time: unavailable")
+        if result["error"]:
+            out.append("Request error: " + result["error"])
+        h = result["headers"]
+        for name in ("server", "cf-ray", "cf-cache-status", "strict-transport-security",
+                     "content-security-policy", "x-content-type-options",
+                     "x-frame-options", "referrer-policy", "permissions-policy",
+                     "set-cookie"):
+            val = header_value(h, name)
+            if val != "Not present":
+                # avoid printing cookie values, which may contain session material
+                if name == "set-cookie":
+                    val = "Present (value intentionally redacted)"
+                out.append(f"{name}: {val}")
+
+    home = results["/"]
+    body = home.get("body", "")
+    headers = home.get("headers", {})
+    out += ["", "3. OBSERVATIONS (MANUAL VALIDATION REQUIRED)"]
+    if header_value(headers, "cf-ray") != "Not present":
+        out.append("Cloudflare indicator: cf-ray response header observed on homepage.")
+    elif header_value(headers, "server") != "Not present" and "cloudflare" in header_value(headers, "server").lower():
+        out.append("Cloudflare indicator: Server header mentions Cloudflare.")
+    else:
+        out.append("Cloudflare indicator: no obvious Cloudflare response header observed. This is inconclusive.")
+    if re.search(r'<meta[^>]+name=["\']generator["\'][^>]+wordpress', body, re.I) or "wp-content/" in body:
+        out.append("WordPress indicators: WordPress-related markup/path detected.")
+    else:
+        out.append("WordPress indicators: not confirmed from the limited homepage sample.")
+    if re.search(r'<meta[^>]+name=["\']generator["\'][^>]+wordpress[^>]*content=["\']wordpress\s*([0-9.]+)', body, re.I):
+        out.append("Possible WordPress version metadata found; inspect homepage source manually.")
+    if results["/xmlrpc.php"]["status"] == 200:
+        out.append("XML-RPC endpoint returned HTTP 200. This does not prove a vulnerability; review whether you need XML-RPC and restrict/disable it if unused.")
+    elif results["/xmlrpc.php"]["status"] in (403, 404, 405):
+        out.append(f"XML-RPC endpoint returned HTTP {results['/xmlrpc.php']['status']}; access may be blocked or endpoint behavior differs.")
+    else:
+        out.append(f"XML-RPC endpoint status: {results['/xmlrpc.php']['status']}; review manually.")
+    if results["/readme.html"]["status"] == 200:
+        out.append("WordPress readme.html is publicly reachable. Consider restricting/removing it if not needed; verify no sensitive details are exposed.")
+    else:
+        out.append(f"readme.html status: {results['/readme.html']['status']}; no conclusion about other version leaks.")
+    for hname in ("strict-transport-security", "content-security-policy", "x-content-type-options", "referrer-policy"):
+        if header_value(headers, hname) == "Not present":
+            out.append(f"Homepage header review: {hname} not observed. Evaluate compatibility before deploying.")
+    out.append("Caching note: dynamic WordPress pages and authenticated/admin pages should not be publicly cached.")
+
+    out += [
+        "", "4. PRIORITY HARDENING CHECKLIST",
+        "[ ] Confirm Cloudflare DNS delegation and orange-cloud proxy for web A/AAAA/CNAME records.",
+        "[ ] Keep MX and mail-related records DNS-only; use Hostinger's exact DKIM records.",
+        "[ ] In Cloudflare, enable suitable managed WAF rules, DDoS protections, and rate limits where available.",
+        "[ ] Restrict WordPress admin access with MFA and strong unique credentials.",
+        "[ ] Update WordPress core, themes, plugins; remove unused plugins/themes.",
+        "[ ] Back up files and database; verify restoration works.",
+        "[ ] Disable file editing in wp-admin (DISALLOW_FILE_EDIT) after confirming deployment workflow.",
+        "[ ] Review XML-RPC necessity; do not block it blindly if a required integration uses it.",
+        "[ ] Ensure wp-admin and logged-in pages are not cached publicly.",
+        "[ ] Configure SPF, Hostinger DKIM, then DMARC reporting and gradual enforcement.",
+        "",
+        "5. LOAD-TESTING SAFETY GATE",
+        "The user reports written Hostinger permission. Confirm the permission covers the exact",
+        "domain, date/time window, test source IP, maximum request rate/concurrency, and endpoints.",
+        "Obtain Cloudflare approval too if traffic traverses Cloudflare. Follow both providers'",
+        "written limits. This script does not generate load or test DDoS mitigation.",
+        "For a first performance baseline, use a staging copy and a provider-approved test plan.",
+        "",
+        "6. LIMITATIONS",
+        "- A small HTTP baseline cannot certify DDoS resistance or identify all vulnerabilities.",
+        "- Cloudflare headers can be removed; their absence does not prove proxy is off.",
+        "- DNS addresses are not proof of origin IP exposure.",
+        "- A 200 response on XML-RPC or readme is an observation, not automatically a vulnerability.",
+        "- No credentials, forms, admin actions, scans, exploit attempts, or stress traffic were used.",
+        "", "END OF REPORT"
+    ]
+
+    filename = f"{DOMAIN}_stage2_wordpress_report.txt"
+    with open(filename, "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+    print(f"Saved report: {filename}")
+    print("\n".join(out))
+
+if __name__ == "__main__":
+    main()
